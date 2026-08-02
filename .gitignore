@@ -1,0 +1,19 @@
+# ---- 数据与密钥 ----
+.env
+storage/
+data/
+logs/
+*.db
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# ---- 系统 ----
+Thumbs.db
+.DS_Store

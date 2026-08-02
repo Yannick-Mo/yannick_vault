@@ -1,0 +1,66 @@
+paths:
+  storage_dir: storage
+  raw_dir: storage/raw
+  chroma_dir: storage/chroma_db
+  db_path: data/yannick_vault.db
+  logs_dir: logs
+  userdict: userdict.txt
+  notes_dir: storage/notes
+embedding:
+  provider: siliconflow
+  batch_size: 64
+  normalize: true
+  dim: 1024
+  retries: 3
+rerank:
+  provider: siliconflow
+  top_k: 5
+llm:
+  provider: api
+  stream: true
+  temperature: 0.2
+  max_tokens: 2048
+retrieval:
+  dense_top_k: 30
+  sparse_top_k: 30
+  rrf_k: 60
+  rrf_top_k: 20
+  final_top_k: 5
+  use_rerank: true
+  query_rewrite_threshold: 0.62
+  query_rewrite_variants: 3
+refusal:
+  absolute_threshold: 0.62
+  margin: 0.1
+splitter:
+  chunk_size: 800
+  overlap: 100
+  min_chunk_size: 60
+  max_parent_tokens: 2000
+ingest:
+  workers: 8
+  allowed_exts:
+  - .pdf
+  - .md
+  - .markdown
+  - .txt
+  - .docx
+  - .pptx
+  - .xlsx
+  ocr_enabled: false
+chat:
+  history_turns: 8
+  max_context_chars: 60000
+watch:
+  enabled: false
+  directory: ''
+  interval_sec: 5
+web_search:
+  enabled: false
+agent:
+  enabled: true
+  max_rounds: 5
+  router: true
+  clarify: true
+  temperature: 0.2
+  max_tokens: 2048
