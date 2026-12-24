@@ -29,6 +29,46 @@ class ToolResult:
     suggestion: str = ""
 
 
+class CitationRegistry:
+    """一次 Agent 运行内的全局引用登记表。
+
+    解决的问题：search_kb 每次调用都从 [1] 重新编号，而最终展示的 citations 是
+    全局累计编号。Agent 多次检索时两者必然错位，模型写的 [2] 会指向另一个文档
+    （溯源失真）。这里让"模型看到的编号"与"最终展示的编号"来自同一张表，
+    并且同一块重复命中不会占两个编号。
+    """
+
+    def __init__(self) -> None:
+        self._id_by_key: dict[str, int] = {}
+        self._hit_by_key: dict[str, object] = {}
+
+    @staticmethod
+    def _key(hit) -> str:
+        return f"{getattr(hit, 'doc_id', 0)}:{getattr(hit, 'chunk_id', 0)}"
+
+    def add(self, hits) -> list[tuple[int, object]]:
+        """登记命中，返回 [(全局编号, hit)]（重复命中返回既有编号）。"""
+        out: list[tuple[int, object]] = []
+        for h in hits or []:
+            key = self._key(h)
+            cid = self._id_by_key.get(key)
+            if cid is None:
+                cid = len(self._id_by_key) + 1
+                self._id_by_key[key] = cid
+                self._hit_by_key[key] = h
+            out.append((cid, self._hit_by_key[key]))
+        return out
+
+    def ordered(self, limit: int | None = None) -> list:
+        """按编号顺序返回去重后的命中（供最终 citations / grounding 使用）。"""
+        items = sorted(self._id_by_key.items(), key=lambda kv: kv[1])
+        hits = [self._hit_by_key[k] for k, _ in items]
+        return hits[:limit] if limit else hits
+
+    def __len__(self) -> int:
+        return len(self._id_by_key)
+
+
 @dataclass
 class ToolContext:
     """工具执行上下文：注入全部服务依赖。"""
@@ -42,6 +82,7 @@ class ToolContext:
     web_search_enabled: bool = False
     confirmed: bool = False
     filters: dict | None = None  # 来自对话页的文件筛选（file_names/doc_ids）
+    citations: CitationRegistry = field(default_factory=CitationRegistry)
 
 
 @dataclass

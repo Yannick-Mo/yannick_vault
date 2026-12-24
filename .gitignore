@@ -5,6 +5,16 @@ data/
 logs/
 *.db
 
+# ---- 日志与临时产物 ----
+*.log
+*.log.*
+# 测试/调试残留（tests/unit/test_loader_extra.py 会在测试目录内写这些文件，
+# 中途 Ctrl-C 或崩溃时来不及 unlink；.env.example 不受上面的 .env 规则影响）
+tests/**/_tmp_*
+**/_tmp_*/
+*.tmp
+~$*
+
 # ---- Python ----
 __pycache__/
 *.py[cod]

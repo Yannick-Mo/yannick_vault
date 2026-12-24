@@ -4,12 +4,21 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
+from core.logging_setup import get_logger
 from core.tools.base import ToolResult, ToolSpec, arg, arg_int
+
+log = get_logger("kb_tools")
 
 
 # ---------------- 文档解析辅助 ----------------
 
 def _resolve_doc(ctx, doc_id, file_name):
+    """按 ID 或文件名定位文档。
+
+    匹配优先级：全名（含扩展名）→ 去扩展名的文件名 → 子串。
+    低优先级命中**多于一个**时返回 None（歧义），避免"报告"这种模糊名字
+    在删除操作里命中到错误文档——宁可让上层追问，也不能删错。
+    """
     if doc_id:
         try:
             return ctx.db.get_file(int(doc_id))
@@ -19,11 +28,24 @@ def _resolve_doc(ctx, doc_id, file_name):
         n = str(file_name).strip().lower()
         if not n:
             return None
-        for f in ctx.db.list_files(limit=100000):
-            full = (getattr(f, "source_name", None) or f.name or "") or ""
-            stem = Path(full).stem.lower()
-            if n == full.lower() or n == stem or (len(n) >= 2 and n in full.lower()):
-                return f
+        files = ctx.db.list_files(limit=100000)
+
+        def display(f) -> str:
+            return (getattr(f, "source_name", None) or f.name or "") or ""
+
+        exact = [f for f in files if n == display(f).lower()]
+        if len(exact) == 1:
+            return exact[0]
+        stem = [f for f in files if n == Path(display(f)).stem.lower()]
+        if len(stem) == 1:
+            return stem[0]
+        fuzzy = [f for f in files if len(n) >= 2 and n in display(f).lower()]
+        if len(fuzzy) == 1:
+            return fuzzy[0]
+        if len(fuzzy) > 1:
+            log.warning("doc_name_ambiguous", name=file_name,
+                        candidates=[display(f) for f in fuzzy[:5]])
+            return None
     return None
 
 
@@ -55,7 +77,8 @@ def _search_kb(ctx, args):
     query = str(arg(args, "query", "")).strip()
     if not query:
         return ToolResult(ok=False, content="缺少检索关键词 query。")
-    top_k = arg_int(args, "top_k", 5)
+    # 模型可能给出过大的 top_k（撑爆上下文与成本），夹紧到合理区间
+    top_k = max(1, min(arg_int(args, "top_k", 5), 20))
     filters: dict = dict(ctx.filters or {})  # 继承对话页的文件筛选
     if arg(args, "file_names"):
         filters["file_names"] = list(args["file_names"])
@@ -77,10 +100,14 @@ def _search_kb(ctx, args):
     if not hits:
         return ToolResult(ok=False, content=f"知识库中未找到与『{query}』相关的文档。")
 
+    # 用全局引用登记表编号：与最终展示的 citations 一致，
+    # 否则多次检索时模型写的 [2] 会被渲染成另一个文档
+    numbered = ctx.citations.add(hits)
+    per_hit = int(ctx.cfg.chat.get("max_reference_chars", 2000))
     lines, citations = [], []
-    for i, h in enumerate(hits, 1):
+    for i, h in numbered:
         text = (h.parent.text if h.parent else h.leaf.text)
-        text = text[:600]
+        text = text[:per_hit]
         page = f"第{h.page}页" if h.page else "无页码"
         lines.append(f"[{i}] 《{h.file_name}》{page}（置信度 {h.cosine:.2f}）\n{text}")
         citations.append(

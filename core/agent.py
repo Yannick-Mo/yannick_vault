@@ -19,8 +19,18 @@ from core.tools.base import ToolContext
 
 log = get_logger("agent")
 
-_CONFIRM_KEYWORDS = ("确认", "确定", "是的", "同意", "好的", "可以", "继续", "删除", "执行")
+_CONFIRM_KEYWORDS = ("确认执行", "确认删除", "确认", "确定执行", "确定删除", "确定", "同意执行", "同意")
+# 极短指令也视为确认，但必须"整句就是它"（"删除吧""可以""好的"），避免子串误伤
+_CONFIRM_SHORT = ("删除", "执行", "继续", "可以", "好的", "是")
 _NEGATIONS = ("不", "别", "否", "取消", "撤销", "不要", "拒绝")
+# 带疑问/求列举语气的消息一律不算确认（"帮我确认一下知识库都有哪些文档？"）
+_QUESTION_MARKERS = (
+    "?", "？", "吗", "呢", "什么", "哪些", "哪个", "怎么", "如何", "为什么", "为啥",
+    "是否", "有没有", "多少", "几", "介绍", "列出", "看看",
+)
+_CONFIRM_FILLERS = ("请", "帮我", "麻烦", "你", "我", "一下", "吧", "了", "的", "那", "就",
+                    "现在", "立即", "马上", "，", ",", "。", ".", "！", "!", "~", " ", "\t", "\n")
+_MAX_CONFIRM_LEN = 20
 _PENDING_TTL = 600  # 秒：挂起操作 10 分钟内未确认自动失效
 
 
@@ -69,6 +79,11 @@ class Agent:
 
             # 管理操作确认流：上一次循环要求确认，且用户本次消息是确认
             pending = self._get_pending(session_id)
+            if pending and not self._pending_is_current(session_id):
+                # 用户中间又聊了别的，挂起操作不再是"正在等待回答的那个问题"
+                self._pending.pop(session_id, None)
+                log.info("agent_pending_dropped_stale_exchange", session_id=session_id)
+                pending = None
             if pending:
                 if self._is_negation(question):
                     # 用户明确否定 → 取消挂起操作（拒绝=取消）
@@ -98,7 +113,9 @@ class Agent:
                 # 确认结果 → 注册 pending，用户下次确认后执行
                 for step in result.tool_steps or []:
                     if step.get("pending_confirm"):
-                        self._register_pending(session_id, step["name"], step["args"])
+                        self._register_pending(
+                            session_id, step["name"], step["args"], message=result.answer
+                        )
         finally:
             set_trace_id(None)
 
@@ -145,14 +162,70 @@ class Agent:
         self._save_result(session_id, result)
         yield ("result", result)
 
-    def _register_pending(self, session_id: int, tool: str, args: dict) -> None:
+    def _register_pending(self, session_id: int, tool: str, args: dict, message: str = "") -> None:
         """由确认结果路由：用户在确认问题上回复后触发执行。"""
-        self._pending[session_id] = {"tool": tool, "args": args, "ts": time.time()}
+        self._pending[session_id] = {
+            "tool": tool,
+            "args": args,
+            "ts": time.time(),
+            "message": message,  # 展示给 UI 的待确认说明
+        }
         log.info("agent_pending_registered", session_id=session_id, tool=tool)
 
     def clear_pending(self, session_id: int) -> None:
         """会话删除时回收挂起操作，避免残留导致误触发。"""
         self._pending.pop(session_id, None)
+
+    def pending_of(self, session_id: int) -> dict | None:
+        """返回当前挂起操作的展示信息（给 UI 渲染显式确认按钮用）。"""
+        p = self._get_pending(session_id)
+        if not p or not self._pending_is_current(session_id):
+            return None
+        return {
+            "tool": p.get("tool"),
+            "args": dict(p.get("args") or {}),
+            "message": p.get("message") or "",
+        }
+
+    def resolve_pending(self, session_id: int, approve: bool) -> Iterator[tuple[str, object]]:
+        """显式批准/拒绝挂起的破坏性操作（UI 按钮路径，不依赖文本关键词）。
+
+        事件流与 chat() 一致，最后一条是 ("result", AnswerResult)。
+        """
+        pending = self.pending_of(session_id)
+        if pending is None:
+            return
+        self._pending.pop(session_id, None)
+        if not approve:
+            result = AnswerResult(
+                question="",
+                answer="已取消该操作，未做任何改动。",
+                clarify=True,
+                trace_id="",
+                latency_ms=0,
+                tool_steps=[{"name": pending["tool"], "args": pending["args"], "cancelled": True}],
+            )
+            self._save_result(session_id, result)
+            yield ("result", result)
+            return
+        yield from self._execute_pending(session_id, "确认执行", pending)
+
+    def _pending_is_current(self, session_id: int) -> bool:
+        """挂起操作是否仍处于"最后一次交互"中。
+
+        只有"上一条助手消息就是在请求确认"时，用户这句回复才可能是在回答它；
+        用户中间问了别的事（并已被回答）之后，就绝不能再把新消息当成确认。
+        """
+        try:
+            msgs = self.db.get_messages(session_id)
+        except Exception:  # pragma: no cover
+            return True
+        for m in reversed(msgs):
+            if m.get("role") != "assistant":
+                continue
+            steps = (m.get("meta") or {}).get("tool_steps") or []
+            return any(s.get("pending_confirm") for s in steps)
+        return False
 
     def _get_pending(self, session_id: int) -> dict | None:
         p = self._pending.get(session_id)
@@ -165,12 +238,36 @@ class Agent:
         return p
 
     def _is_confirmation(self, question: str) -> bool:
+        """严格判定"用户是否在同意执行挂起的破坏性操作"。
+
+        历史教训：旧实现是宽泛关键词 + 子串匹配（含"好的/可以/继续/确认/删除/执行"），
+        实测「帮我确认一下知识库都有哪些文档？」这类完全无关的消息会被当成同意，
+        真的把文档删掉。现在要求：整句话就是在确认，且不带疑问/列举语气。
+        """
         q = question.strip().rstrip("。！？!? ")
-        if not q:
+        if not q or len(q) > _MAX_CONFIRM_LEN:
             return False
         if any(n in q for n in _NEGATIONS):
             return False
-        return any(k in q for k in _CONFIRM_KEYWORDS)
+        if any(m in q for m in _QUESTION_MARKERS):
+            return False
+
+        hit = next((k for k in _CONFIRM_KEYWORDS if k in q), None)
+        if hit is not None and self._only_confirm_residue(q.replace(hit, "")):
+            return True
+
+        # 极短指令（"删除吧""可以""好的"）：必须整句就是它 + 礼貌填充词
+        for word in _CONFIRM_SHORT:
+            if q.startswith(word) and self._only_confirm_residue(q[len(word):]):
+                return True
+        return False
+
+    @staticmethod
+    def _only_confirm_residue(rest: str, tolerance: int = 2) -> bool:
+        """去掉礼貌填充词后，剩余内容必须几乎为空 —— 说明整句就是在确认。"""
+        for filler in _CONFIRM_FILLERS:
+            rest = rest.replace(filler, "")
+        return len(rest.strip()) <= tolerance
 
     def _is_negation(self, question: str) -> bool:
         q = question.strip().rstrip("。！？!? ")

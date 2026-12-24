@@ -13,7 +13,7 @@ from core.retriever import Hit, Retriever
 
 log = get_logger("qa")
 
-MAX_REFERENCE_CHARS = 800  # 每条引用的文本截断
+MAX_REFERENCE_CHARS = 2000  # 每条引用的默认截断长度（可用 chat.max_reference_chars 覆盖）
 
 
 @dataclass
@@ -99,12 +99,15 @@ class QAEngine:
     # ---------- 上下文与 Prompt ----------
     def _build_context(self, hits: list[Hit]) -> tuple[str, list[dict]]:
         budget = self.cfg.chat.get("max_context_chars", 60000)
+        # 单条引用的截断上限：必须不小于父块的实际长度（父块按 max_parent_tokens 切），
+        # 否则"小块检索、大块喂 LLM"的收益会被截断吃掉
+        per_hit = int(self.cfg.chat.get("max_reference_chars", MAX_REFERENCE_CHARS))
         parts: list[str] = []
         citations: list[dict] = []
         used = 0
         for i, h in enumerate(hits, start=1):
             text = h.parent.text if h.parent else h.leaf.text
-            text = text[:MAX_REFERENCE_CHARS]
+            text = text[:per_hit]
             page = f"第{h.page}页" if h.page else "无页码"
             item = f"[{i}] 《{h.file_name}》{page}:\n{text}"
             if used and used + len(item) > budget:
@@ -202,10 +205,20 @@ class QAEngine:
             yield result
             return
         full: list[str] = []
-        for delta in self.llm.complete(prompt, history=history, stream=True):
-            if isinstance(delta, str):
-                full.append(delta)
-                yield delta
+        try:
+            for delta in self.llm.complete(prompt, history=history, stream=True):
+                if isinstance(delta, str):
+                    full.append(delta)
+                    yield delta
+        except Exception as e:
+            # 流式路径的 tenacity 重试拿不到"迭代期"的异常（生成器），
+            # 所以这里必须兜底：已生成的内容不能让用户白等
+            log.error("qa_stream_failed", trace_id=result.trace_id, error=str(e))
+            if not full:
+                raise
+            tail = "\n\n（生成中断，以上为已生成内容）"
+            full.append(tail)
+            yield tail
         result = self.finalize(result, "".join(full), t0)
         log.info(
             "qa_completed",
@@ -218,17 +231,22 @@ class QAEngine:
 
 
 def _merge_hits(hits: list[Hit]) -> list[Hit]:
-    """按 chunk_id 去重并保持顺序（保留首个出现；score 与 cosine 各取最大）。"""
+    """按 chunk_id 去重（score/cosine 各取最大），并按置信度降序返回。
+
+    关键：改写反思的目的是"用变体问题找更好的命中"，所以合并后必须重排。
+    只做去重、保持首次出现顺序的话，新命中会被追加到队尾，hits[0] 仍是原来的
+    低置信结果，should_refuse 完全不会改善——等于白花一次 LLM + 多次检索。
+    """
     best: dict[int, Hit] = {}
-    for h in hits:
-        if h.chunk_id not in best:
+    order: dict[int, int] = {}
+    for i, h in enumerate(hits):
+        cur = best.get(h.chunk_id)
+        if cur is None:
             best[h.chunk_id] = h
+            order[h.chunk_id] = i
             continue
-        cur = best[h.chunk_id]
         if h.score > cur.score:
             cur.score = h.score
         if h.cosine > cur.cosine:
             cur.cosine = h.cosine
-    order = {h.chunk_id: i for i, h in enumerate(hits)}
-    merged = sorted(best.values(), key=lambda h: order[h.chunk_id])
-    return merged
+    return sorted(best.values(), key=lambda h: (-h.cosine, order[h.chunk_id]))

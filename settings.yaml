@@ -51,6 +51,9 @@ ingest:
 chat:
   history_turns: 8
   max_context_chars: 60000
+  # 单条引用/工具返回的截断长度。应不小于父块的实际长度（见 splitter.max_parent_tokens），
+  # 否则"小块检索、大块喂 LLM"的收益会被截断吃掉
+  max_reference_chars: 2000
 watch:
   enabled: false
   directory: ''
@@ -64,3 +67,8 @@ agent:
   clarify: true
   temperature: 0.2
   max_tokens: 2048
+  # 知识问答意图下，若模型一次检索都没做就直接作答，是否拒答。
+  # 关掉它等于放弃"答案必须有知识库依据"这条护栏（不推荐）
+  require_kb_grounding: true
+  # 返回给 UI 的引用条数上限（编号与工具返回给模型的编号一致）
+  max_citations: 20

@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextvars
 import logging
 import sys
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import structlog
@@ -30,7 +31,13 @@ def add_trace_id(logger, method_name, event_dict):
 
 def setup_logging(logs_dir: Path, level: int = logging.INFO) -> None:
     logs_dir.mkdir(parents=True, exist_ok=True)
-    file_handler = logging.FileHandler(logs_dir / "yannick_vault.log", encoding="utf-8")
+    # 轮转日志：长时间运行（flask/streamlit/watch 共用一份日志）不至于把磁盘写满
+    file_handler = RotatingFileHandler(
+        logs_dir / "yannick_vault.log",
+        maxBytes=10 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
     file_handler.setLevel(level)
 
     stream_handler = logging.StreamHandler(sys.stdout)

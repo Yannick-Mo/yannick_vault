@@ -41,6 +41,19 @@ _OPS = {
 }
 
 
+def _guard_pow(base, exp) -> None:
+    """拦掉 `9**9**9` 这类会把进程算死的表达式。
+
+    表达式由 LLM 生成（而文档内容可以影响 LLM），所以必须有规模上限，
+    否则一次恶意/失误输入就能占满 CPU 与内存。
+    """
+    if isinstance(exp, int) and isinstance(base, int):
+        if abs(base) > 1 and exp > 1000:
+            raise ValueError("指数过大，已拒绝计算。")
+        if exp > 10000:
+            raise ValueError("指数过大，已拒绝计算。")
+
+
 def safe_eval(expression: str):
     """AST 白名单求值：仅允许数字、四则运算、幂、常用 math 函数。"""
     expr = expression.strip().replace("×", "*").replace("÷", "/").replace("^", "**")
@@ -62,7 +75,13 @@ def safe_eval(expression: str):
             op = _OPS.get(type(node.op))
             if op is None:
                 raise ValueError(f"不支持的操作符 {type(node.op).__name__}。")
-            return op(_eval(node.left), _eval(node.right))
+            left, right = _eval(node.left), _eval(node.right)
+            if isinstance(node.op, ast.Pow):
+                _guard_pow(left, right)
+            try:
+                return op(left, right)
+            except OverflowError:
+                raise ValueError("计算结果溢出（数值过大）。") from None
         if isinstance(node, ast.UnaryOp):
             if isinstance(node.op, ast.USub):
                 return -_eval(node.operand)
@@ -78,7 +97,10 @@ def safe_eval(expression: str):
                 fn = _MATH_FUNCS[node.func.id]
                 if not callable(fn):
                     raise ValueError("不允许的符号。")
-                return fn(*[_eval(a) for a in node.args])
+                try:
+                    return fn(*[_eval(a) for a in node.args])
+                except OverflowError:
+                    raise ValueError("计算结果溢出（数值过大）。") from None
             raise ValueError("仅支持 math 函数调用。")
         raise ValueError("不支持的表达式语法。")
 
@@ -86,6 +108,8 @@ def safe_eval(expression: str):
         val = _eval(tree)
     except ZeroDivisionError:
         raise ValueError("除数为 0，无法计算。")
+    except RecursionError:
+        raise ValueError("表达式嵌套过深，无法计算。")
     if isinstance(val, float):
         val = round(val, 10)
     return val

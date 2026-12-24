@@ -57,16 +57,23 @@ class Services:
         return self._embedder
 
     def _check_dim(self) -> None:
-        """更换 embedding 模型（维度变化）时提示重建索引。"""
-        if self._indexer is not None:
-            return
+        """嵌入维度一致性检查：配置值 vs 实际模型输出 vs 库中记录。"""
+        cur = int(self.cfg.embedding.get("dim", 0) or 0)
+        actual = int(getattr(self._embedder, "dim", 0) or 0)
+        if actual and cur and actual != cur:
+            log.warning(
+                "embedding_dim_mismatch",
+                configured=cur,
+                actual=actual,
+                hint="settings.yaml 的 embedding.dim 与实际模型输出维度不一致，写入向量会失败",
+            )
         stored_dim = self.db.get_meta("embedding_dim")
-        if stored_dim and int(stored_dim) != int(self.cfg.embedding.get("dim", 0)) and not self._dim_warned:
+        if stored_dim and cur and int(stored_dim) != cur and not self._dim_warned:
             self._dim_warned = True
             log.warning(
                 "embedding_dim_changed",
                 stored=stored_dim,
-                current=self.cfg.embedding.get("dim", 0),
+                current=cur,
                 hint="运行 scripts/rebuild_index.py 重建索引",
             )
 
@@ -127,10 +134,32 @@ class Services:
             self._ingest = IngestEngine(self.cfg, self.db, self.indexer, self.embedder)
         return self._ingest
 
-    def reload_providers(self) -> None:
-        """设置页修改后重载配置与 Provider（保留 db / indexer）。"""
-        self.cfg = get_config()
+    def reindex_all(self, progress_cb=None) -> list[dict]:
+        """从 SQLite 的块重建全部向量（不重新解析源文件）。
+
+        这是"SSOT 可重建"的正确用法：源文件被移动或删除也能恢复，
+        且不会因为重解析导致内容与库中记录不一致。
+        """
+        return self.ingest.reindex_from_db(progress_cb=progress_cb)
+
+    def reindex_docs(self, doc_ids: list[int], progress_cb=None) -> list[dict]:
+        return self.ingest.reindex_from_db(doc_ids=doc_ids, progress_cb=progress_cb)
+
+    def reload_providers(self) -> Config:
+        """设置页修改后重载配置与 Provider（保留 db / indexer）。
+
+        旧实现调用 get_config() 拿到的是**同一个缓存对象**，所以任何绕过 UI 的
+        修改（手工编辑 settings.yaml、另一进程写入）都不会生效。这里走
+        get_config(force_reload=True) 真正重新读盘，并同步进程级缓存，
+        避免"self.cfg 是新的、get_config() 还是旧的"这种分裂。
+        """
+        try:
+            self.cfg = get_config(force_reload=True)
+        except Exception as e:
+            log.warning("config_reload_failed", error=str(e))
+            self.cfg = get_config()
         for attr in ("_embedder", "_reranker", "_llm", "_retriever", "_qa", "_ingest", "_agent"):
             setattr(self, attr, None)
         self._dim_warned = False
         log.info("services_reloaded")
+        return self.cfg

@@ -125,32 +125,35 @@ class Retriever:
         return {"$and": clauses}
 
     def _resolve_allowed_doc_ids(self, filters: dict | None) -> set[int] | None:
-        """把 filters 的 doc_ids / file_names 解析为稀疏端允许的 doc_id 集合。None 表示不过滤。
+        """把 filters 的 doc_ids / file_name(s) 解析为允许的 doc_id 集合。None 表示不过滤。
 
-        文件名匹配顺序：源名 → 文件名（含扩展名）→ 文件名去扩展名 → 含扩展名文件名子串。
+        文件名匹配顺序：源名 → 文件名（含扩展名）→ 文件名去扩展名 → 子串。
+        关键：dense 与 sparse 两侧必须用**同一个**集合判定，否则会出现
+        "语义通道按精确名过滤、关键词通道按模糊名过滤"的不对称召回。
         """
         if not filters:
             return None
+        explicit = False
+        ids: set[int] = set()
         if filters.get("doc_ids"):
-            return {int(d) for d in filters["doc_ids"]}
+            explicit = True
+            ids |= {int(d) for d in filters["doc_ids"]}
+        names = []
+        if filters.get("file_name"):
+            names.append(filters["file_name"])
         if filters.get("file_names"):
-            names = [n.lower().strip() for n in filters["file_names"] if n and str(n).strip()]
-            ids: set[int] = set()
+            names.extend(filters["file_names"])
+        names = [str(n).strip().lower() for n in names if n and str(n).strip()]
+        if names:
+            explicit = True
             for f in self.db.list_files(limit=100000):
-                full = (getattr(f, "source_name", None) or f.name) or f.name
-                cand = full.lower()
-                cand_stem = Path(cand).stem
+                full = ((getattr(f, "source_name", None) or f.name) or "").lower()
+                cand_stem = Path(full).stem
                 for n in names:
-                    if (
-                        n == cand
-                        or n == cand_stem
-                        or (n.endswith(Path(f.name).suffix.lower()) and n in cand)
-                        or (len(n) >= 2 and n in cand_stem)
-                    ):
+                    if n == full or n == cand_stem or (len(n) >= 2 and n in full):
                         ids.add(f.id)
                         break
-            return ids
-        return None
+        return ids if explicit else None
 
     def hybrid_search(
         self,
@@ -162,7 +165,21 @@ class Retriever:
         r = self.cfg.retrieval
         top_k = top_k or r.get("final_top_k", 5)
         use_rerank = r.get("use_rerank", True) if use_rerank is None else use_rerank
-        where = self._metadata_where(filters)
+        allowed_doc_ids = self._resolve_allowed_doc_ids(filters)
+        if allowed_doc_ids is not None and not allowed_doc_ids:
+            return []  # 指定了 doc_ids/file_names 但无匹配文档
+        indexed_doc_ids = self.db.indexed_doc_ids()
+        if not indexed_doc_ids:
+            return []
+        # 有明确筛选时按解析出的 doc_id 集合下推（与 sparse 端用同一集合，
+        # 否则"按精确文件名过滤语义通道、按模糊名过滤关键词通道"会不对称，
+        # 用户传不带扩展名的名字时语义通道会整个失明）；集合过大则改为后过滤。
+        if allowed_doc_ids is not None and len(allowed_doc_ids) <= 200:
+            where = {"doc_id": {"$in": sorted(allowed_doc_ids)}}
+        elif filters:
+            where = self._metadata_where(filters)
+        else:
+            where = None
 
         # 1) 语义 Top-K（score 即余弦相似度）
         emb = self.embedder.embed([query])[0]
@@ -172,27 +189,33 @@ class Retriever:
 
         # 2) 关键词 Top-K（BM25 不支持下推 where，按允许 doc_id 后过滤）
         sparse = self.sparse.search(query, k=r.get("sparse_top_k", 20))
-        allowed_doc_ids = self._resolve_allowed_doc_ids(filters)
         if allowed_doc_ids is not None:
-            if not allowed_doc_ids:
-                return []  # 指定了 doc_ids/file_names 但无匹配文档
             sparse = [
                 x for x in sparse
                 if (c := self.db.get_chunk(x[0])) is not None and c.doc_id in allowed_doc_ids
             ]
 
-        # 3) RRF 融合取 Top-15
+        # 3) RRF 融合后按文档状态过滤：状态不是 indexed 的文档（失败/重复/重导中途）
+        #    即使残留向量也不得进入结果，否则会把失效内容当成依据引用出去
         fused = rrf_fuse(dense, sparse, k=r.get("rrf_k", 60))[: r.get("rrf_top_k", 15)]
+        chunk_map = {cid: self.db.get_chunk(cid) for cid, _ in fused}
+        fused = [
+            (cid, s)
+            for cid, s in fused
+            if (c := chunk_map.get(cid)) is not None
+            and c.doc_id in indexed_doc_ids
+            and (allowed_doc_ids is None or c.doc_id in allowed_doc_ids)
+        ]
+        if not fused:
+            return []
+
         # 4) 重排
         conf_reranker = (
             use_rerank
             and getattr(self.reranker, "confidence_scores", False)
         )
         if use_rerank and fused:
-            fetched = {}
-            for cid, _s in fused:
-                fetched[cid] = self.db.get_chunk(cid)
-            pairs = [(fetched[cid].text if fetched[cid] else "", s) for cid, s in fused]
+            pairs = [(chunk_map[cid].text if chunk_map.get(cid) else "", s) for cid, s in fused]
             reranked = self.reranker.rerank(
                 query, pairs, top_k=min(top_k, len(fused))
             )
@@ -200,10 +223,17 @@ class Retriever:
         else:
             chosen = [(cid, s, s) for cid, s in fused[:top_k]]
 
+        # 只被 BM25 命中的候选在 dense 结果里没有分数，补算真实余弦，
+        # 否则会被记为 0.0 并被拒答护栏误判成"没找到相关内容"
+        if not conf_reranker:
+            missing = [cid for cid, _s, _f in chosen if cid not in cosine_map]
+            if missing:
+                cosine_map.update(self.indexer.similarities(emb, missing))
+
         # 5) 父子块展开
         hits: list[Hit] = []
         for cid, rrf_score, final_score in chosen:
-            leaf = self.db.get_chunk(cid)
+            leaf = chunk_map.get(cid) or self.db.get_chunk(cid)
             if not leaf:
                 continue
             file = self.db.get_file(leaf.doc_id)
@@ -221,4 +251,6 @@ class Retriever:
                     cosine=(final_score if conf_reranker else cosine_map.get(cid, 0.0)),
                 )
             )
+        # 统一按置信度降序（BM25 单独命中的块可能插到前面，排序后交给上层的 Top-N 才正确）
+        hits.sort(key=lambda h: h.cosine, reverse=True)
         return hits

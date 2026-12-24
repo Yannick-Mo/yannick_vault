@@ -1,32 +1,57 @@
+# ============ YannickVault 运行依赖 ============
+# 约定：主要依赖都写成 `包>=下界,<上界` 的兼容区间——下界是项目实际用到的 API 起点，
+# 上界是已知不兼容的大版本，避免 `pip install -U` 拉进破坏性版本。
+# 本项目不需要锁到具体小版本；若要完全可复现，请用 `pip freeze > requirements.lock.txt`。
+
 # ---- 核心 ----
-python-dotenv>=1.0
-PyYAML>=6.0
-structlog>=24
-tenacity>=8
+python-dotenv>=1.0,<2
+PyYAML>=6.0,<7
+structlog>=24,<27
+tenacity>=8,<10
 
 # ---- UI ----
-streamlit>=1.28
+# 上界 1.61：本机验证可用版本为 1.60.0；streamlit 1.60 的 starlette gzip 中间件
+# 需要 starlette>=0.46（见下方 starlette 条目）。
+streamlit>=1.40,<1.61
+# 间接依赖但必须显式约束：streamlit 1.60 只声明 `starlette>=0.40,<2`，而它 import 的
+# starlette.middleware.gzip.DEFAULT_EXCLUDED_CONTENT_TYPES 是 0.46.0 才加入的，
+# 装到 0.41.3 会直接 `ImportError: cannot import name 'DEFAULT_EXCLUDED_CONTENT_TYPES'`
+# （即本机 `import streamlit` 崩溃的原因）。0.46.0 之前均缺少该常量。
+starlette>=0.46,<2
 
-# ---- 解析 ----
-PyMuPDF>=1.23
-python-docx>=1.0
-python-pptx>=1.0
-openpyxl>=3.1
+# ---- 解析（文档加载 core/loader.py） ----
+PyMuPDF>=1.23,<2
+python-docx>=1.0,<2
+python-pptx>=1.0,<1.1
+openpyxl>=3.1,<4
 
 # ---- 检索 ----
-chromadb>=0.5
-rank-bm25>=0.2
-jieba>=0.42
+chromadb>=0.5,<2
+rank-bm25>=0.2,<0.3
+jieba>=0.42,<0.43
 
 # ---- LLM / Embedding ----
-openai>=1.0
-requests>=2.31
+openai>=1.30,<4
+requests>=2.31,<3
+# providers/embedding/openai_emb.py 与多个测试直接 import numpy
+numpy>=1.24,<3
 
-# ---- Agent ----
-duckduckgo-search>=6.0
+# ---- Agent 联网搜索 ----
+duckduckgo-search>=6.0,<9      # core/agent.py、core/tools/util_tools.py 使用其 DDGS
 
-# ---- 可选 ----
-watchdog>=2.1        # 目录监听
-pytest>=8.0          # 测试
-sentence-transformers>=2.2  # 本地嵌入兜底（可选，重）
-cross-encoder>=2.0   # 本地重排兜底（可选，重）
+# ---- 可选能力 ----
+watchdog>=2.1,<7               # scripts/watch.py 目录监听（settings.yaml watch.enabled）
+sentence-transformers>=3.0,<7  # 本地嵌入/重排兜底（可选，重：会拉 torch）；CrossEncoder 亦出自此包
+
+# ---- 测试 ----
+pytest>=8,<10
+
+# ---- OCR（可选，扫描件；settings.yaml 里 ingest.ocr_enabled 默认 false） ----
+# 用系统 Tesseract：pytesseract 只是调用壳，必须另外安装系统级 Tesseract 并配中文语言包。
+# core/loader.py 仅在启用 OCR 时才 import PIL/pytesseract，所以默认不装也能正常跑；
+# 需要 OCR 时再单独安装（本文件不列入，避免默认环境被拖重）：
+#   pip install "pillow>=9,<13" "pytesseract>=0.3.10,<0.4"
+# 系统 Tesseract 安装要点：
+#   - Windows: 安装 UB-Mannheim 版 Tesseract，并把安装目录加入 PATH
+#   - 中文支持: 需要 tessdata/chi_sim.traineddata（代码里 lang="chi_sim+eng"）
+#   - 自建镜像可设 TESSDATA_PREFIX 指向 tessdata 目录

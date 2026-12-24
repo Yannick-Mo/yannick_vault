@@ -47,6 +47,7 @@ class FileRecord:
     status: str = ST_PENDING
     error_msg: str | None = None
     created_at: float = 0.0
+    status_at: float = 0.0
 
 
 class Database:
@@ -118,10 +119,14 @@ class Database:
                 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id);
                 """
             )
-            # 轻量迁移：老库补 source_name / meta_json 列（不改 SCHEMA_VERSION）
+            # 轻量迁移：老库补 source_name / status_at / meta_json 列（不改 SCHEMA_VERSION）
             cols = [r["name"] for r in self._conn.execute("PRAGMA table_info(files)").fetchall()]
             if "source_name" not in cols:
                 self._conn.execute("ALTER TABLE files ADD COLUMN source_name TEXT")
+            if "status_at" not in cols:
+                # 状态变更时间：用于识别"卡在 indexing"的僵尸记录（进程被中断）
+                self._conn.execute("ALTER TABLE files ADD COLUMN status_at REAL")
+                self._conn.execute("UPDATE files SET status_at=? WHERE status_at IS NULL", (time.time(),))
             mcols = [r["name"] for r in self._conn.execute("PRAGMA table_info(messages)").fetchall()]
             if "meta_json" not in mcols:
                 self._conn.execute("ALTER TABLE messages ADD COLUMN meta_json TEXT")
@@ -147,8 +152,8 @@ class Database:
             if row:
                 self._conn.execute(
                     "UPDATE files SET content_hash=?, mtime=?, status=?, error_msg=NULL, "
-                    "source_name=COALESCE(?, source_name) WHERE id=?",
-                    (content_hash, mtime, ST_PENDING, source_name, row["id"]),
+                    "status_at=?, source_name=COALESCE(?, source_name) WHERE id=?",
+                    (content_hash, mtime, ST_PENDING, now, source_name, row["id"]),
                 )
                 # 重新 SELECT 返回最新记录（status=pending），避免拿到更新前的旧状态
                 updated = self._conn.execute(
@@ -156,9 +161,9 @@ class Database:
                 ).fetchone()
                 return self._to_file(updated), False
             cur = self._conn.execute(
-                "INSERT INTO files (path,name,source_name,ext,content_hash,mtime,status,created_at) "
-                "VALUES (?,?,?,?,?,?,?,?)",
-                (path, name, source_name, ext, content_hash, mtime, ST_PENDING, now),
+                "INSERT INTO files (path,name,source_name,ext,content_hash,mtime,status,created_at,status_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (path, name, source_name, ext, content_hash, mtime, ST_PENDING, now, now),
             )
             new_id = cur.lastrowid
         return self.get_file(new_id), True
@@ -166,9 +171,15 @@ class Database:
     def mark_file_status(self, file_id: int, status: str, error_msg: str | None = None) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "UPDATE files SET status=?, error_msg=? WHERE id=?",
-                (status, error_msg, file_id),
+                "UPDATE files SET status=?, error_msg=?, status_at=? WHERE id=?",
+                (status, error_msg, time.time(), file_id),
             )
+
+    def find_file_by_path(self, path: str) -> FileRecord | None:
+        """按路径查记录：最外层异常里 file 尚未定义时用它兜底写状态。"""
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM files WHERE path=?", (str(path),)).fetchone()
+            return self._to_file(row) if row else None
 
     def get_file(self, file_id: int) -> FileRecord | None:
         with self._lock:
@@ -188,6 +199,28 @@ class Database:
                 ).fetchall()
             return [self._to_file(r) for r in rows]
 
+    def claim_by_hash(self, file_id: int, content_hash: str) -> FileRecord | None:
+        """在同一个临界区内完成"查重 + 占用"，返回已存在的正本（若有）。
+
+        为什么必须原子：并发导入（默认 workers=8）时，"算 hash → 查重 → 标记"
+        三步之间若没有锁，每个线程都看不到别人还没置 indexed 的记录，
+        于是同内容的多个文件全部入库（实测 4 个同内容文件 → 4 份向量）。
+        这里把查重与置 indexing 合并到一次加锁的事务里，后来的线程就能看见占用。
+        """
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT * FROM files WHERE content_hash=? AND status IN (?,?) AND id!=? "
+                "ORDER BY id LIMIT 1",
+                (content_hash, ST_INDEXED, ST_INDEXING, file_id),
+            ).fetchone()
+            if row:
+                return self._to_file(row)
+            self._conn.execute(
+                "UPDATE files SET status=?, status_at=?, error_msg=NULL WHERE id=?",
+                (ST_INDEXING, time.time(), file_id),
+            )
+            return None
+
     def find_indexed_by_hash(self, content_hash: str, exclude_id: int | None = None) -> FileRecord | None:
         with self._lock:
             if exclude_id is None:
@@ -202,14 +235,47 @@ class Database:
                 ).fetchone()
             return self._to_file(row) if row else None
 
-    def files_needing_index(self) -> list[FileRecord]:
-        """断点续传：从 failed / embedding_failed / pending 继续。"""
+    def files_needing_index(self, stale_indexing_sec: float = 1800.0) -> list[FileRecord]:
+        """断点续传：从 failed / embedding_failed / pending 继续。
+
+        另外纳入"卡住的 indexing"：进程被中断（上传大文件时 kill、断电）会留下
+        停在 indexing 的记录，既不完成也不重试，成为用户看不见的僵尸。
+        仅在超过 stale_indexing_sec 未更新状态时才纳入，避免打断正在运行的批次。
+        """
+        cutoff = time.time() - stale_indexing_sec
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM files WHERE status IN (?,?,?) ORDER BY id",
-                (ST_PENDING, ST_FAILED, ST_EMBEDDING_FAILED),
+                "SELECT * FROM files WHERE status IN (?,?,?) "
+                "OR (status=? AND (status_at IS NULL OR status_at < ?)) ORDER BY id",
+                (ST_PENDING, ST_FAILED, ST_EMBEDDING_FAILED, ST_INDEXING, cutoff),
             ).fetchall()
             return [self._to_file(r) for r in rows]
+
+    def find_duplicates_by_hash(self, content_hash: str, exclude_id: int | None = None) -> list[FileRecord]:
+        """同内容（同 hash）的重复记录。删除被索引的正本时需要它们来兜底恢复。"""
+        with self._lock:
+            if exclude_id is None:
+                rows = self._conn.execute(
+                    "SELECT * FROM files WHERE content_hash=? AND status=? ORDER BY id",
+                    (content_hash, ST_DUPLICATE),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM files WHERE content_hash=? AND status=? AND id!=? ORDER BY id",
+                    (content_hash, ST_DUPLICATE, exclude_id),
+                ).fetchall()
+            return [self._to_file(r) for r in rows]
+
+    def restore_duplicates_by_hash(self, content_hash: str, exclude_id: int | None = None) -> list[FileRecord]:
+        """把同 hash 的 duplicate 记录置回 pending，返回被恢复的记录。
+
+        背景：正本被删除时，副本此前被标记为 duplicate 且没有落任何索引，
+        若不恢复就会出现"内容凭空消失且无法重试"的数据丢失。
+        """
+        restored = self.find_duplicates_by_hash(content_hash, exclude_id=exclude_id)
+        for f in restored:
+            self.mark_file_status(f.id, ST_PENDING, None)
+        return restored
 
     def mark_all_indexed_as_pending(self) -> None:
         """重建索引用：把已索引文件全部置回 pending。"""
@@ -283,9 +349,18 @@ class Database:
             return self._to_chunk(row) if row else None
 
     def all_chunks_for_bm25(self) -> list[Chunk]:
+        """BM25 语料 = 可检索块（叶块）且所属文档已成功索引。
+
+        父块只用于"喂 LLM 的上下文"，不参与召回；状态非 indexed 的文档
+        （失败 / 重复 / 重导中途）不得进入检索，否则会出现幽灵内容。
+        口径必须与 count_retrievable_chunks() 完全一致，否则 SparseIndex 会
+        因为计数永远对不上而在每次检索时全量重建。
+        """
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM chunks ORDER BY id"
+                "SELECT chunks.* FROM chunks JOIN files ON files.id=chunks.doc_id "
+                "WHERE files.status=? AND chunks.parent_id IS NOT NULL ORDER BY chunks.id",
+                (ST_INDEXED,),
             ).fetchall()
             return [self._to_chunk(r) for r in rows]
 
@@ -293,14 +368,36 @@ class Database:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM chunks WHERE doc_id=?", (file_id,))
 
-    def count_indexed_chunks(self) -> int:
+    def count_retrievable_chunks(self) -> int:
+        """可检索块数量（叶块 + 文档已索引），与向量库条数一一对应。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT COUNT(*) c FROM chunks JOIN files ON files.id=chunks.doc_id "
-                "WHERE files.status=?",
+                "WHERE files.status=? AND chunks.parent_id IS NOT NULL",
                 (ST_INDEXED,),
             ).fetchone()
             return int(row["c"])
+
+    # 兼容旧名：语义已收敛为"可检索块"，与 Chroma 向量条数一致
+    def count_indexed_chunks(self) -> int:
+        return self.count_retrievable_chunks()
+
+    def indexed_doc_ids(self) -> set[int]:
+        """当前可被检索的文档 id 集合（检索端统一用它过滤）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id FROM files WHERE status=?", (ST_INDEXED,)
+            ).fetchall()
+            return {int(r["id"]) for r in rows}
+
+    def chunk_counts_by_doc(self) -> dict[int, int]:
+        """一次查出每个文档的可检索块数，替代 UI 里的 N+1 查询。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT doc_id, COUNT(*) c FROM chunks "
+                "WHERE parent_id IS NOT NULL GROUP BY doc_id"
+            ).fetchall()
+            return {int(r["doc_id"]): int(r["c"]) for r in rows}
 
     def count_doc_chunks(self, doc_id: int) -> int:
         with self._lock:
@@ -422,13 +519,24 @@ class Database:
             files = self._conn.execute(
                 "SELECT status, COUNT(*) c FROM files GROUP BY status"
             ).fetchall()
+            # chunks = 可检索块（叶块），与向量库条数一致；chunks_total 含父块
+            retrievable = self._conn.execute(
+                "SELECT COUNT(*) c FROM chunks JOIN files ON files.id=chunks.doc_id "
+                "WHERE files.status=? AND chunks.parent_id IS NOT NULL",
+                (ST_INDEXED,),
+            ).fetchone()["c"]
             total_chunks = self._conn.execute("SELECT COUNT(*) c FROM chunks").fetchone()["c"]
+            parent_chunks = self._conn.execute(
+                "SELECT COUNT(*) c FROM chunks WHERE parent_id IS NULL"
+            ).fetchone()["c"]
             last_indexed = self._conn.execute(
                 "SELECT MAX(created_at) t FROM files WHERE status=?", (ST_INDEXED,)
             ).fetchone()["t"]
         return {
             "files": {r["status"]: r["c"] for r in files},
-            "chunks": total_chunks,
+            "chunks": retrievable,
+            "chunks_total": total_chunks,
+            "parent_chunks": parent_chunks,
             "last_indexed_at": last_indexed,
         }
 
@@ -447,6 +555,7 @@ class Database:
             status=row["status"],
             error_msg=row["error_msg"],
             created_at=row["created_at"],
+            status_at=(row["status_at"] if "status_at" in keys else 0.0) or 0.0,
         )
 
     @staticmethod

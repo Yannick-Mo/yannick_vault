@@ -1,5 +1,20 @@
 {
   "_说明": "金标数据集。positive 用于检索/问答评测，source_files 需与入库文档文件名匹配（支持子串匹配）；negative 为知识库中不存在答案的问题，用于验证拒答。",
+  "_分段说明": "推荐把样本拆成 calibrate / holdout 两段，且两段不重叠：calibrate 段给 scripts/calibrate.py 标定拒答阈值，holdout 段给 scripts/eval.py 出指标。两段都为空时，脚本会回退使用下面的顶层 positive/negative，并提示「建议拆分留出集」（此时标定与评测同源，指标会过拟合）。",
+  "_填写示例": {
+    "calibrate": {"positive": [{"question": "标定用的真实问题？", "expected_answer": "可选", "source_files": ["真实文档.pdf"]}], "negative": ["标定用的、知识库中不存在答案的问题"]},
+    "holdout": {"positive": [{"question": "留出集里的真实问题？", "expected_answer": "可选", "source_files": ["真实文档.pdf"]}], "negative": ["留出集里的、知识库中不存在答案的问题"]}
+  },
+  "calibrate": {
+    "_说明": "标定用样本（正例格式同顶层 positive，负例为问题字符串）。留空表示回退使用顶层 positive/negative。",
+    "positive": [],
+    "negative": []
+  },
+  "holdout": {
+    "_说明": "留出集样本，仅用于 scripts/eval.py 出指标。留空表示回退使用 calibrate 段（脚本会打印警告）。",
+    "positive": [],
+    "negative": []
+  },
   "positive": [
     {
       "question": "示例问题：文档里关于某某主题是怎么说的？",
